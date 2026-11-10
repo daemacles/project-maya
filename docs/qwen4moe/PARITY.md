@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 942 rows of its setting tables name a setting (ds4 288, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 833 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (833).
+- docs/SETTINGS.md: 943 rows of its setting tables name a setting (ds4 289, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 834 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (834).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -811,7 +811,7 @@ A large per-token table read lazily from the SSD / mmap with a row cache and rea
 
 - Flags: `--ple-gguf` (maya), `--ple-inflight` (maya), `--ple-io` (maya), `--ple-row-cache` (maya)
 - INFO / STAT keys: `eg_cache_cap` (ds4), `eg_cache_row_bytes` (ds4), `eg_cache_rows` (ds4), `eg_lookup_hits` (ds4), `eg_lookup_reads` (ds4), `eg_lookup_rows` (ds4), `eg_prefetch_hits` (ds4), `eg_prefetch_io_ms` (ds4), `eg_prefetch_reads` (ds4), `eg_prefetch_rows` (ds4), `eg_prefetch_wait_ms` (ds4), `engram_layers` (ds4), `engram_lookups` (ds4), `engram_ms` (ds4, hy4)
-- docs/SETTINGS.md: 13 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_LRU_MB`, `HY4_ENGRAM_ODIRECT`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
+- docs/SETTINGS.md: 14 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_CACHE_MB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_LRU_MB`, `HY4_ENGRAM_ODIRECT`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
 
 ### prefill-chunk
 
@@ -2242,6 +2242,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_UMA_FREE` | ds4 | unified-memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | ds4 | unified-memory |
 | `MAYA_DS4_UMA_CAP` | ds4 | unified-memory |
+
+#### DeepSeek: the Engram row cache
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `DS4_ENGRAM_CACHE_MB` | ds4 | ple-table |
 
 #### DeepSeek: Engram prompt read-ahead
 
