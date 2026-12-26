@@ -1640,6 +1640,10 @@ __global__ void hp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
 }
+__global__ void fcpu_add_kernel(float* __restrict__ acc, const float* __restrict__ src, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += src[i];
+}
 __global__ void hp_add_f16_kernel(float* __restrict__ acc, const uint16_t* __restrict__ src, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) acc[i] += __half2float(__ushort_as_half(src[i]));
@@ -3645,6 +3649,7 @@ struct Model::Impl {
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+        for (FlowCpu& f : fcpus) fcpu_free(f);   // (the workers use them: after their end)
         // Drain CpuPrefill and HostReducer cleanly BEFORE releasing either's shared buffers.
         chunk_sig.abort_and_wake();
         for (auto& G : groups) {
@@ -10222,6 +10227,224 @@ struct Model::Impl {
         it.left.store(in_ram && copy_mode ? 3 * NH : 3, std::memory_order_relaxed);
         ++(in_ram ? c.it_ram : hit ? c.it_lc : from_helper ? c.it_helper : c.it_file);
     }
+    // MAYA_DS4_FLOW_CPU=1 (off): a single-chunk prompt's least-picked streamed experts of each layer computed on the
+    // CPU lane's pools while the ring streams the busier ones; their sums are added to the layer's as one more vector.
+    // The cut comes from the routing's row counts and fixed costs (MAYA_DS4_FLOW_CPU_COST=a,b,g,o,s: ms for an
+    // expert's first row, for each further row, for a streamed expert, a layer's overhead, and the most experts
+    // streamed before the routing is known), never from live timing, so a run's sums do not depend on the machine's
+    // load. A state a device: the next device's thread may enter its layer while the last one's is leaving its own.
+    struct FlowCpu {
+        struct Ent { int e, r0, n; };     // an expert and its rows [r0, r0 + n) in tok / w
+        struct Unit { int ent, off, n; }; // up to kMxCpuMaxN of an expert's rows, off from the wave's first row
+        double a = 0.09, b = 0.04, g = 0.87, o = 2.0;   // measured on 2x Xeon Platinum 8168 and PCIe 3.0 x16
+        int spec = 8, cap = 0;
+        bool active = false;
+        float *x = nullptr, *rw = nullptr, *out = nullptr;   // pinned [cap][dim], [cap][kPicks], [cap][dim]
+        int* ridx = nullptr;                                 // pinned [cap][kPicks]
+        std::vector<char> take;      // by expert: the CPU computes it this layer
+        std::vector<Ent> ents;
+        std::vector<int> tok;
+        std::vector<float> w, h, y;
+        std::vector<uint8_t> aq, hq;
+        std::thread th;
+        long long layers = 0, experts = 0, rows = 0, streamed = 0;
+        double cpu_ms = 0, wait_ms = 0;
+    };
+    FlowCpu fcpus[32];   // by device
+    static bool fcpu_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_FLOW_CPU");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool fcpu_ok(const Layer& l, const Chunk& c, int T) const {
+        if (!fcpu_on() || o.seqs > 1 ||   // (--parallel: a decode window's CPU lane may be using the same pools)
+            !c.flow || c.fl_T.size() != 1 || l.nm != 1 || l.mtp || l.n_cls > 1 || pools.empty() ||
+            (int) pools.size() < NH || T > 4096 || l.host_list.empty() || chunk_par() ||
+            l.dev < 0 || l.dev >= 32)
+            return false;
+        if (NH < 1 || l.ffn % NH != 0 || g.dim % NH != 0 ||
+            gg::expert_type(l.lay, 0) != gg::expert_type(l.lay, 1))
+            return false;
+        for (int e : l.host_list)   // (each one's bytes must be readable here: a copy, or the file's mapping)
+            if (mx_part_ptr(l, e, 0, 0) == nullptr) return false;
+        gg::IqCpu fm;
+        std::string e;
+        return gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), g.dim, l.ffn, fm, e);
+    }
+    void fcpu_free(FlowCpu& f) {
+        for (void* q : {(void*) f.x, (void*) f.rw, (void*) f.out, (void*) f.ridx}) if (q != nullptr) cudaFreeHost(q);
+        f.x = f.rw = f.out = nullptr;
+        f.ridx = nullptr;
+        f.cap = 0;
+    }
+    bool fcpu_room(FlowCpu& f, int T, cudaStream_t s, std::string& err) {
+        if (T <= f.cap) return true;
+        CK(cudaStreamSynchronize(s));   // (a layer's sums may still be copied out of the old buffer)
+        fcpu_free(f);
+        const int n = std::max(1024, (T + 511) / 512 * 512);
+        const auto pin = [](auto** q, size_t bytes) {
+            return cudaHostAlloc((void**) q, bytes, cudaHostAllocPortable) == cudaSuccess;
+        };
+        if (!pin(&f.x, (size_t) n * g.dim * 4) || !pin(&f.out, (size_t) n * g.dim * 4) ||
+            !pin(&f.rw, (size_t) n * kPicks * 4) || !pin(&f.ridx, (size_t) n * kPicks * 4)) {
+            err = "MAYA_DS4_FLOW_CPU: no pinned memory for its buffers";
+            return false;
+        }
+        f.cap = n;
+        return true;
+    }
+    // which of the layer's routed experts (bounds b) the CPU takes: the fewest rows first, until its time reaches the
+    // time the ring needs for the rest; those streamed before the routing was known stay with the ring
+    void fcpu_cut(const Layer& l, const Chunk& c, const std::vector<int>& b) {
+        FlowCpu& f = fcpus[(size_t) l.dev];
+        f.take.assign((size_t) l.n_exp, 0);
+        std::vector<std::pair<int, int>> v;
+        int early = 0;
+        for (int e : l.host_list) {
+            const int s = l.vs_pin[e], n = b[(size_t) s + 1] - b[(size_t) s];
+            if (s < l.pv_n + c.n_spec) ++early;
+            else if (n > 0) v.push_back({n, e});
+        }
+        std::sort(v.begin(), v.end());
+        double cpu = f.o, gpu = f.g * (double) (v.size() + (size_t) early);
+        int n_take = 0;
+        for (const auto& q : v) {
+            const double t = f.a + f.b * (q.first - 1);
+            if (cpu + t > gpu - f.g) break;
+            cpu += t;
+            gpu -= f.g;
+            f.take[(size_t) q.second] = 1;
+            ++n_take;
+        }
+        f.active = n_take > 0;
+        f.streamed += (long long) v.size() - n_take + early;
+    }
+    // the taken experts' weighted sums over the chunk's T rows into out, on the CPU lane's pools
+    void fcpu_run(const Layer& l, int T) {
+        const double t0 = now_ms();
+        FlowCpu& f = fcpus[(size_t) l.dev];
+        const int E = g.dim, FF = l.ffn, FFh = FF / NH, Eh = E / NH, N = gg::kMxCpuMaxN;
+        gg::IqCpu fm;
+        std::string e0;
+        gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, e0);
+        const auto both = [&](int n, const std::function<void(int)>& job) {   // (n jobs over every node's pool)
+            std::function<void(int)> q[kMaxNH];
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    if (j * NH + X < n) job(j * NH + X);
+                };
+            run_nodes((n + NH - 1) / NH, q);
+        };
+        // the taken rows by expert, each expert's in token order
+        std::vector<int> cnt((size_t) l.n_exp, 0);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < l.k_exp; ++i) {
+                const int e = f.ridx[(size_t) t * kPicks + i];
+                if (e >= 0 && e < l.n_exp && f.take[(size_t) e]) ++cnt[(size_t) e];
+            }
+        f.ents.clear();
+        std::vector<int> at((size_t) l.n_exp, 0);
+        int rows = 0;
+        for (int e = 0; e < l.n_exp; ++e)
+            if (cnt[(size_t) e] > 0) {
+                f.ents.push_back({e, rows, cnt[(size_t) e]});
+                at[(size_t) e] = rows;
+                rows += cnt[(size_t) e];
+            }
+        f.tok.resize((size_t) rows);
+        f.w.resize((size_t) rows);
+        std::vector<char> used((size_t) T, 0);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < l.k_exp; ++i) {
+                const int e = f.ridx[(size_t) t * kPicks + i];
+                if (e < 0 || e >= l.n_exp || !f.take[(size_t) e]) continue;
+                const int r = at[(size_t) e]++;
+                f.tok[(size_t) r] = t;
+                f.w[(size_t) r] = f.rw[(size_t) t * kPicks + i];
+                used[(size_t) t] = 1;
+            }
+        const size_t ab = align256(fm.act_bytes), hb = align256(fm.h_bytes);
+        if (f.aq.size() < (size_t) T * ab) f.aq.resize((size_t) T * ab);
+        both(T, [&](int t) {
+            std::memset(f.out + (size_t) t * E, 0, (size_t) E * 4);
+            if (used[(size_t) t]) gg::iq_cpu_quant(fm.gu_act, f.x + (size_t) t * E, E, f.aq.data() + (size_t) t * ab);
+        });
+        constexpr int kWave = 1024;   // rows at a time: h and y stay near the caches
+        const int GB = 4, DB = 4, RG = (FFh + GB - 1) / GB, RD = (Eh + DB - 1) / DB;
+        std::vector<FlowCpu::Unit> un;
+        std::vector<std::vector<int>> by((size_t) T);
+        for (size_t i0 = 0; i0 < f.ents.size();) {
+            if (any_run_abort_signal()) return;   // (the layer fails after the join: its partial sums are not used)
+            size_t i1 = i0;
+            const int w0 = f.ents[i0].r0;
+            un.clear();
+            int wn = 0;
+            while (i1 < f.ents.size() && (i1 == i0 || wn + f.ents[i1].n <= kWave)) {
+                const FlowCpu::Ent& en = f.ents[i1];
+                for (int o = 0; o < en.n; o += N) un.push_back({(int) i1, wn + o, std::min(N, en.n - o)});
+                wn += en.n;
+                ++i1;
+            }
+            if (f.h.size() < (size_t) wn * FF) f.h.resize((size_t) wn * FF);
+            if (f.y.size() < (size_t) wn * E) f.y.resize((size_t) wn * E);
+            if (f.hq.size() < (size_t) wn * hb) f.hq.resize((size_t) wn * hb);
+            std::function<void(int)> q[kMaxNH];
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    const FlowCpu::Unit& u = un[(size_t) (j / GB)];
+                    const int e = f.ents[(size_t) u.ent].e, r0 = (j % GB) * RG, r1 = std::min(FFh, r0 + RG);
+                    const void* ap[gg::kMxCpuMaxN];
+                    float* hp[gg::kMxCpuMaxN];
+                    for (int i = 0; i < u.n; ++i) {
+                        ap[i] = f.aq.data() + (size_t) f.tok[(size_t) (w0 + u.off + i)] * ab;
+                        hp[i] = f.h.data() + (size_t) (u.off + i) * FF + (size_t) X * FFh;
+                    }
+                    gg::iq_cpu_gate_up(fm, mx_part_ptr(l, e, 0, X), mx_part_ptr(l, e, 1, X), ap, u.n, hp, r0, r1, g.lim);
+                };
+            run_nodes((int) un.size() * GB, q);
+            both(wn, [&](int r) {
+                gg::iq_cpu_quant(fm.d_act, f.h.data() + (size_t) r * FF, FF, f.hq.data() + (size_t) r * hb);
+            });
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    const FlowCpu::Unit& u = un[(size_t) (j / DB)];
+                    const int e = f.ents[(size_t) u.ent].e, r0 = (j % DB) * RD, r1 = std::min(Eh, r0 + RD);
+                    const void* hp[gg::kMxCpuMaxN];
+                    float* yp[gg::kMxCpuMaxN];
+                    for (int i = 0; i < u.n; ++i) {
+                        hp[i] = f.hq.data() + (size_t) (u.off + i) * hb;
+                        yp[i] = f.y.data() + (size_t) (u.off + i) * E + (size_t) X * Eh;
+                    }
+                    gg::iq_cpu_down(fm, mx_part_ptr(l, e, 2, X), hp, u.n, yp, r0, r1);
+                };
+            run_nodes((int) un.size() * DB, q);
+            for (auto& v : by) v.clear();
+            for (int r = 0; r < wn; ++r) by[(size_t) f.tok[(size_t) (w0 + r)]].push_back(r);
+            both(T, [&](int t) {
+                float* o = f.out + (size_t) t * E;
+                for (int r : by[(size_t) t]) {
+                    const float w = f.w[(size_t) (w0 + r)];
+                    const float* y = f.y.data() + (size_t) r * E;
+                    for (int j = 0; j < E; ++j) o[j] += w * y[j];
+                }
+            });
+            i0 = i1;
+        }
+        ++f.layers;
+        f.experts += (long long) f.ents.size();
+        f.rows += rows;
+        f.cpu_ms += now_ms() - t0;
+    }
+    // the worker's end awaited on every way out of the layer, its buffers free again after it
+    struct FlowCpuJoin {
+        FlowCpu& f;
+        ~FlowCpuJoin() {
+            if (f.th.joinable()) f.th.join();
+            f.active = false;
+        }
+    };
     // the likely experts of (chunk k, layer il) for T tokens, first in its stream: the CPU lane's experts whose chance
     // to be picked at least once, 1 - (1 - share)^(picks), is at least DS4_SPEC_Q (0.9: the reads are what takes the
     // time, an unpicked one costs a whole read, and the routing is known a few ms after the layer before is done -
@@ -10263,6 +10486,12 @@ struct Model::Impl {
             return a.first > b.first;
         });
         if (cand.size() > (size_t) (c.S + c.ring_n)) cand.resize((size_t) (c.S + c.ring_n));
+        if (fcpu_ok(l, c, T)) {
+            FlowCpu& f = fcpus[(size_t) l.dev];
+            static const char* const cost = ds4_env("DS4_FLOW_CPU_COST");
+            if (cost != nullptr) std::sscanf(cost, "%lf,%lf,%lf,%lf,%d", &f.a, &f.b, &f.g, &f.o, &f.spec);
+            if (cand.size() > (size_t) std::max(0, f.spec)) cand.resize((size_t) std::max(0, f.spec));
+        }
         std::vector<char> is((size_t) l.n_exp, 0);
         int j = 0;
         for (const auto& x : cand) {
@@ -10286,6 +10515,7 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
+            if (fcpus[(size_t) l.dev].active && fcpus[(size_t) l.dev].take[(size_t) e]) continue;   // (the CPU's: its rows leave a gap in the bounds)
             if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
     }
@@ -10551,7 +10781,8 @@ struct Model::Impl {
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
         int k2 = 0, il2 = 0;
         if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
-        const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
+        const size_t R = (size_t) c.ring_n,
+                     bmax = fcpus[(size_t) L0.dev].active ? std::max<size_t>(1, std::min<size_t>(32, R / 4)) : std::max<size_t>(1, R / 2);
         int v_done = 0;
         while (c.n_comp < le) {
             if (any_run_abort_signal()) {
@@ -10589,6 +10820,31 @@ struct Model::Impl {
             int* bc = c.bc_pin + (size_t) (c.n_batch % (uint64_t) c.bc_n) * c.bc_w;
             int* bcd = c.bc_dev + (size_t) (c.n_batch % (uint64_t) c.bc_n) * c.bc_w;
             ++c.n_batch;
+            if (fcpus[(size_t) L0.dev].active) {
+                // (rows of the CPU's experts may lie between two items': a set ends at every such gap, its own end
+                //  bound after its starts - at most two entries an item)
+                int sm[65], sb[65], ns = 0, nb = 0;
+                for (int m = 0; m < n; ++m) {
+                    const int v = fit(c, i0 + (size_t) m).v;
+                    if (m == 0 || b[(size_t) v] != b[(size_t) fit(c, i0 + (size_t) m - 1).v + 1]) {
+                        if (m > 0) bc[nb++] = b[(size_t) fit(c, i0 + (size_t) m - 1).v + 1];
+                        sm[ns] = m;
+                        sb[ns++] = nb;
+                    }
+                    bc[nb++] = b[(size_t) v];
+                }
+                bc[nb++] = b[(size_t) fit(c, i1 - 1).v + 1];
+                sm[ns] = n;
+                CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % R], 0));
+                CK(cudaMemcpyAsync(bcd, bc, (size_t) nb * 4, cudaMemcpyHostToDevice, s));
+                for (int q = 0; q < ns; ++q) {
+                    const int nq = sm[q + 1] - sm[q];
+                    if (bc[sb[q] + nq] > bc[sb[q]] &&
+                        !run_set(d, c, vx, c.ring + ((i0 + (size_t) sm[q]) % R) * c.ring_stride, 0, c.ring_stride,
+                                 bcd + sb[q], bc + sb[q], 0, nq, T, err))
+                        return false;
+                }
+            } else {
             // (the items' virtual slots ascend and the slots between them have no rows: their bounds side by side)
             for (int m = 0; m < n; ++m) bc[m] = b[(size_t) fit(c, i0 + (size_t) m).v];
             bc[n] = b[(size_t) fit(c, i1 - 1).v + 1];
@@ -10605,6 +10861,7 @@ struct Model::Impl {
                 }
                 if (!run_set(d, c, vx, c.ring + (i0 % R) * c.ring_stride, 0, c.ring_stride, bcd, bc, 0, n, T, err))
                     return false;
+            }
             }
             for (size_t i = i0; i < i1; ++i) CK(cudaEventRecord(c.ring_free[i % R], s));
             kick(s);
@@ -28105,6 +28362,11 @@ struct Model::Impl {
         std::vector<char> rh_vt;
         unsigned rh_sq = 0;
         bool hp_ran = false;
+        const bool fc_ok = mi == 0 && nm == 1 && !hpp && !rhp && !xsum && !cpu_ok && !moe_slab_on && !do_am_ov &&
+                           fcpu_ok(L0, c, T);
+        FlowCpu& fcpu = fcpus[(size_t) l.dev];
+        if (fc_ok && !fcpu_room(fcpu, T, s, err)) return false;
+        FlowCpuJoin fc_join{fcpu};
         if (do_am_ov) {
             // Overlap Attention Slabs 2..N-1 AR on c.ar_s with MoE front [0, am_t_ready) hc_mix + hc_split +
             // router + route + shared expert on s! c.ar_own_free[1] guarantees Slabs 0..1 ArHcFused completed.
@@ -28401,6 +28663,11 @@ struct Model::Impl {
             }
             const cudaStream_t to_host = side ? d.st2 : s;
             CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, to_host));
+            if (fc_ok) {
+                CK(cudaMemcpyAsync(fcpu.x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(fcpu.ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(fcpu.rw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
+            }
             if (hpp) {
                 HelperPrompt& hp = *stage;
                 if (!side) {
@@ -28518,11 +28785,36 @@ struct Model::Impl {
                               cudaMemcpyDeviceToHost));
             }
         }
+        if (fc_ok) {
+            fcpu_cut(L0, c, b);
+            if (fcpu.active) fcpu.th = std::thread([this, &L0, T] { fcpu_run(L0, T); });
+        }
         if (c.flow) {
+            const bool fc_ran = fcpu.active && fc_ok;
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)) ||
                 (hp_ran && !hp_join(*stage, d, c, T, err)))
                 return false;
+            if (fc_ran) {
+                const double tw = now_ms();
+                fcpu.th.join();
+                fcpu.wait_ms += now_ms() - tw;
+                if (any_run_abort_signal()) {
+                    err = chunk_sig.abort_reason();
+                    return false;
+                }
+                const size_t n = (size_t) T * D;
+                CK(cudaMemcpyAsync(c.y, fcpu.out, n * 4, cudaMemcpyHostToDevice, s));
+                fcpu_add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(c.acc, c.y, n);
+                static const bool say = std::getenv("DS4_FLOW_STATS") != nullptr;
+                if (say && fcpu.layers % 12 == 0) {
+                    std::fprintf(stderr, "ds4: flow cpu: %lld layers, %lld experts (%lld rows) on the CPU in %.0f ms, "
+                                         "%lld streamed, the GPU waited %.0f ms\n", fcpu.layers, fcpu.experts,
+                                 fcpu.rows, fcpu.cpu_ms, fcpu.streamed, fcpu.wait_ms);
+                    fcpu.layers = fcpu.experts = fcpu.rows = fcpu.streamed = 0;
+                    fcpu.cpu_ms = fcpu.wait_ms = 0;
+                }
+            }
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
             static const bool flow_ar_dma = [] {
                 const char* on = ds4_env("DS4_FLOW_AR_DMA");
