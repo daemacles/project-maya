@@ -72,7 +72,8 @@ Perplexity was 3.953 on the fixed text; #959 alone gave 3.961.
 ## Looked at and left out
 
 Survey of 29 December 2026, 323 open pull requests. None of these is a fault in
-the pull request: they do not reach this pack or this machine.
+the pull request: most do not reach this pack or this machine, and the table
+says why the others were left.
 
 | Pull requests | Why |
 | --- | --- |
@@ -82,3 +83,9 @@ the pull request: they do not reach this pack or this machine.
 | #2365 | Saves about 15 ms, and only on additions of 2 to 7 tokens |
 | #1510, #1029, #2248 | Their authors measured little or no gain on a comparable setup |
 | #2180, #902, #1258 | Change the answers |
+| #1764 | Two of its three parts are for MXFP4 experts, which this pack does not have; the third was not tried alone |
+| #2259 | Off by default, and helps only when separate requests repeat the same text; not measured here |
+| #1141 | Saves about 7 ms a turn at 220,000 tokens by its author's figures, on an old base |
+| #1024 | Huge pages for pinned RAM, on an old base that conflicts with this `main`; not measured here |
+| #1932 | Works only with the whole Engram table locked in RAM, about 161 GB here, more than is free beside the experts |
+| #1738 | A draft; matters only if experts spill to the wrong CPU socket's RAM, which was not checked here |
