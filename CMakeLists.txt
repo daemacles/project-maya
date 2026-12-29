@@ -1064,7 +1064,7 @@ endif()
 # the placed experts leave (src/ds4/ds4_engram_io.hpp; host code only)
 if(NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_engram_cache_test.cpp")
   add_executable(ds4_engram_cache_test EXCLUDE_FROM_ALL tests/ds4_engram_cache_test.cpp)
-  target_link_libraries(ds4_engram_cache_test PRIVATE strata_warnings Threads::Threads)
+  target_link_libraries(ds4_engram_cache_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_engram_cache_test COMMAND ds4_engram_cache_test)
 endif()
 # maya-ds4 --parallel, DS4_MULTI_ATTN: a multi step's window buffers side by side and the attention's launches over them

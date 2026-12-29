@@ -9,10 +9,10 @@
 #include <cassert>
 #include <cstdio>
 
-using strata::ds4::eg_cache_default_rows;
-using strata::ds4::EgRowCache;
-using strata::ds4::kEgCacheDefaultMax;
-using strata::ds4::kEgRowIndexBytes;
+using maya::ds4::eg_cache_default_rows;
+using maya::ds4::EgRowCache;
+using maya::ds4::kEgCacheDefaultMax;
+using maya::ds4::kEgRowIndexBytes;
 
 namespace {
 

@@ -22,10 +22,25 @@ line and the exact version taken in `Upstream-Head:`.
 | [#2232](https://github.com/mw00/project-maya/pull/2232) | `ce817047` | Each CPU socket reads its own copy of an expert's input | On; `DS4_ACT_COPY=0` turns it off |
 | [#1880](https://github.com/mw00/project-maya/pull/1880) | `24a3361f` | AVX-512 rounding of the CPU experts' inputs; same results bit for bit | `DS4_Q8K_FAST=1`, off by default |
 | [#947](https://github.com/mw00/project-maya/pull/947) | `faa01682` | Keeps more Engram table rows in RAM, up to 16 GiB, so repeated text is read from disk less | On; `DS4_ENGRAM_CACHE_MB=256` gives the old size |
+| #947 on this `main` | ours | Its test under the project's present name. Drop with #947 | |
 | Fork only | ours | This folder, and the line numbers in `tools/intel_src_pass.py` | |
 
 If upstream merges #959, the fork-only commit after it still applies: it
 changes how #959's share is computed, not which experts it takes.
+
+## What it measured
+
+DeepSeek V4.1-Flash 1214 Maya-M on the machine above, 29 December 2026, means
+of three starts each in one session. The old patch is `MAYA_DS4_FLOW_CPU=1`,
+kept on the branch `ds4-flow-cpu-v1244`.
+
+| | This branch | The old patch |
+| --- | --- | --- |
+| Five short additions, 319 to 3,239 tokens | 15.71 s | 15.32 s |
+| First read of 24,009 tokens | 15.89 s | 17.97 s |
+| Writing | 55.2 tok/s | 53.5 tok/s |
+
+Perplexity was 3.953 on the fixed text; #959 alone gave 3.961.
 
 ## Moving to a newer upstream `main`
 
