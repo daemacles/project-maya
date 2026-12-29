@@ -938,6 +938,13 @@ struct Chunk {
     float* pc_y = nullptr;
     int* pc_tok = nullptr;
     size_t pc_x_n = 0, pc_y_n = 0, pc_tok_n = 0;
+    // (DS4_PREFILL_CPU_SUMS) the rows' weights read back too; pc_y then holds the share's weighted sum by token, not
+    // its outputs by row; the lane's scratch: quantized inputs, a wave's h, quantized h and outputs
+    float* pc_w = nullptr;
+    size_t pc_w_n = 0;
+    bool pc_sums = false;
+    std::vector<uint8_t> pc_aq, pc_hq;
+    std::vector<float> pc_h, pc_o;
     int pc_v0 = INT_MAX, pc_r0 = 0, pc_r1 = 0;
     std::thread pc_th;
     cudaEvent_t pc_ev = nullptr;
@@ -1670,6 +1677,10 @@ __global__ void write_vs512_kernel(int* __restrict__ dst, VsPack512 p, int n) {
 __global__ void hp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+__global__ void pcpu_add_kernel(float* __restrict__ acc, const float* __restrict__ src, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += src[i];
 }
 __global__ void hp_add_f16_kernel(float* __restrict__ acc, const uint16_t* __restrict__ src, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -10801,8 +10812,9 @@ struct Model::Impl {
         const char* dma = std::getenv("DS4_FLOW_COPY_DMA");
         const bool dmad = copy_mode && cp_dma && dma != nullptr && std::atoi(dma) != 0;
         const Layer& l = L[(size_t) pc_il];
+        // (the two ways to compute a share take different times: each keeps its own line)
         k += " x" + std::to_string(std::thread::hardware_concurrency()) + " | " + std::to_string(cpu_threads()) +
-             " threads, " + std::to_string(NH) + (NH > 1 ? " nodes" : " node") + " | " + o.pack + " | layer " +
+             (pcpu_sums_on() ? " threads by sums, " : " threads, ") + std::to_string(NH) + (NH > 1 ? " nodes" : " node") + " | " + o.pack + " | layer " +
              std::to_string(pc_il) + " " + lane_fmt(l) + " | " + (dmad ? "copies DMA'd" : "staged") + " |";
         for (const Dev& d : devs) {
             char bus[32] = "?";
@@ -10928,14 +10940,14 @@ struct Model::Impl {
             if (c.pc_ev_set) (void) cudaEventSynchronize(c.pc_ev);
             (void) cudaEventDestroy(c.pc_ev);
         }
-        for (void* p : {(void*) c.pc_x, (void*) c.pc_y, (void*) c.pc_tok})
+        for (void* p : {(void*) c.pc_x, (void*) c.pc_y, (void*) c.pc_tok, (void*) c.pc_w})
             if (p != nullptr) (void) cudaFreeHost(p);
         (void) cudaGetLastError();
         c.pc_ev = nullptr;
         c.pc_ev_set = false;
-        c.pc_x = c.pc_y = nullptr;
+        c.pc_x = c.pc_y = c.pc_w = nullptr;
         c.pc_tok = nullptr;
-        c.pc_x_n = c.pc_y_n = c.pc_tok_n = 0;
+        c.pc_x_n = c.pc_y_n = c.pc_tok_n = c.pc_w_n = 0;
         c.pc_v0 = INT_MAX;
     }
     // expert e of layer l held in RAM where the lane reads it, so the share never reads from the drive: a GGUF's
@@ -10956,6 +10968,117 @@ struct Model::Impl {
         for (int e : L0.host_list)
             if (pcpu_ram(L0, e)) return true;
         return false;
+    }
+    // MAYA_DS4_PREFILL_CPU_SUMS (on; 0: #959's own way): a GGUF share computed in waves over every node's pool - the
+    // chunk's inputs quantized once a token on all of them - and summed by token on the host, so one vector a token
+    // goes up instead of one an expert's row
+    static bool pcpu_sums_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PREFILL_CPU_SUMS");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    // (the experts taken, by expert; not where the sums are kept in fixed point, DS4_LANE_PARITY: those need each row)
+    bool pcpu_sums_ok(const Chunk& c, const Layer& l, const std::vector<char>& taken) const {
+        if (!pcpu_sums_on() || l.lay.fmt != gg::kFmtMXFP4 || chunk_par() || c.row_w == nullptr || pools.empty() ||
+            (int) pools.size() < NH || NH < 1 || l.ffn % NH != 0 || g.dim % NH != 0 ||
+            gg::expert_type(l.lay, 0) != gg::expert_type(l.lay, 1) || l.ffn != g.ff ||   // (mx_part_ptr splits g.ff rows)
+            gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 || gg::expert_type(l.lay, 2) == gg::kTypeMXFP4)
+            return false;
+        for (int e = 0; e < l.n_exp; ++e)
+            if (taken[(size_t) e])
+                for (int r = 0; r < 3; ++r)
+                    if (mx_part_ptr(l, e, r, 0) == nullptr) return false;
+        gg::IqCpu fm;
+        std::string e;
+        return gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), g.dim, l.ffn, fm, e);
+    }
+    // the share's experts ex (expert, virtual slot; rows by the bounds b) into pc_y [T][dim]: each token's weighted sum
+    void pcpu_sums(const Layer& l, Chunk& c, const std::vector<std::pair<int, int>>& ex, const std::vector<int>& b, int T) {
+        struct Unit { int e, r, n; };   // up to kMxCpuMaxN rows of expert e from sorted row r on
+        const int E = g.dim, FF = l.ffn, FFh = FF / NH, Eh = E / NH, N = gg::kMxCpuMaxN;
+        gg::IqCpu fm;
+        std::string e0;
+        gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, e0);
+        const auto all = [&](int n, const std::function<void(int)>& job) {   // (n jobs over every node's pool)
+            std::function<void(int)> q[kMaxNH];
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    if (j * NH + X < n) job(j * NH + X);
+                };
+            run_nodes((n + NH - 1) / NH, q);
+        };
+        std::vector<char> used((size_t) T, 0);
+        for (int r = c.pc_r0; r < c.pc_r1; ++r) used[(size_t) c.pc_tok[r]] = 1;
+        const size_t ab = align256(fm.act_bytes), hb = align256(fm.h_bytes);
+        if (c.pc_aq.size() < (size_t) T * ab) c.pc_aq.resize((size_t) T * ab);
+        all(T, [&](int t) {
+            std::memset(c.pc_y + (size_t) t * E, 0, (size_t) E * 4);
+            if (used[(size_t) t]) gg::iq_cpu_quant(fm.gu_act, c.pc_x + (size_t) t * E, E, c.pc_aq.data() + (size_t) t * ab);
+        });
+        constexpr int kWave = 1024;   // rows at a time: h and the outputs stay near the caches
+        const int GB = 4, DB = 4, RG = (FFh + GB - 1) / GB, RD = (Eh + DB - 1) / DB;
+        std::vector<Unit> un;
+        std::vector<std::vector<int>> by((size_t) T);
+        for (size_t i = 0; i < ex.size();) {
+            if (any_run_abort_signal()) return;   // (the run fails after the join: its partial sums are not used)
+            const int w0 = b[(size_t) ex[i].second];
+            int w1 = w0;
+            un.clear();
+            // (the share's virtual slots are side by side, so are its rows; at least one expert a wave)
+            for (; i < ex.size(); ++i) {
+                const int rb = b[(size_t) ex[i].second], re = b[(size_t) ex[i].second + 1];
+                if (w1 > w0 && re - w0 > kWave) break;
+                for (int r = rb; r < re; r += N) un.push_back({ex[i].first, r, std::min(N, re - r)});
+                w1 = re;
+            }
+            const size_t wn = (size_t) (w1 - w0);
+            if (c.pc_h.size() < wn * FF) c.pc_h.resize(wn * FF);
+            if (c.pc_o.size() < wn * E) c.pc_o.resize(wn * E);
+            if (c.pc_hq.size() < wn * hb) c.pc_hq.resize(wn * hb);
+            std::function<void(int)> q[kMaxNH];
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    const Unit& u = un[(size_t) (j / GB)];
+                    const int r0 = (j % GB) * RG, r1 = std::min(FFh, r0 + RG);
+                    const void* ap[gg::kMxCpuMaxN];
+                    float* hp[gg::kMxCpuMaxN];
+                    for (int k = 0; k < u.n; ++k) {
+                        ap[k] = c.pc_aq.data() + (size_t) c.pc_tok[u.r + k] * ab;
+                        hp[k] = c.pc_h.data() + (size_t) (u.r + k - w0) * FF + (size_t) X * FFh;
+                    }
+                    if (r0 < r1)
+                        gg::iq_cpu_gate_up(fm, mx_part_ptr(l, u.e, 0, X), mx_part_ptr(l, u.e, 1, X), ap, u.n, hp, r0, r1, g.lim);
+                };
+            run_nodes((int) un.size() * GB, q);
+            all((int) wn, [&](int r) {
+                gg::iq_cpu_quant(fm.d_act, c.pc_h.data() + (size_t) r * FF, FF, c.pc_hq.data() + (size_t) r * hb);
+            });
+            for (int X = 0; X < NH; ++X)
+                q[X] = [&, X](int j) {
+                    const Unit& u = un[(size_t) (j / DB)];
+                    const int r0 = (j % DB) * RD, r1 = std::min(Eh, r0 + RD);
+                    const void* hp[gg::kMxCpuMaxN];
+                    float* yp[gg::kMxCpuMaxN];
+                    for (int k = 0; k < u.n; ++k) {
+                        hp[k] = c.pc_hq.data() + (size_t) (u.r + k - w0) * hb;
+                        yp[k] = c.pc_o.data() + (size_t) (u.r + k - w0) * E + (size_t) X * Eh;
+                    }
+                    if (r0 < r1) gg::iq_cpu_down(fm, mx_part_ptr(l, u.e, 2, X), hp, u.n, yp, r0, r1);
+                };
+            run_nodes((int) un.size() * DB, q);
+            for (auto& v : by) v.clear();
+            for (int r = w0; r < w1; ++r) by[(size_t) c.pc_tok[r]].push_back(r);
+            all(T, [&](int t) {
+                float* to = c.pc_y + (size_t) t * E;
+                for (int r : by[(size_t) t]) {
+                    const float w = c.pc_w[r];
+                    const float* y = c.pc_o.data() + (size_t) (r - w0) * E;
+                    for (int k = 0; k < E; ++k) to[k] += w * y[k];
+                }
+            });
+        }
     }
     // after the layer's routing (bounds b by virtual slot, read back): choose the CPU share, sort again, read back the
     // inputs and start the lane on them; b2 the new bounds (empty: no share, b as it was)
@@ -11018,12 +11141,17 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(c.pc_x, c.x, xn * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(c.pc_tok, c.row_tok, tn * 4, cudaMemcpyDeviceToHost, s));
+        c.pc_sums = pcpu_sums_ok(c, l, cpu_e);
+        if (c.pc_sums) {
+            if (!pcpu_grow(c.pc_w, c.pc_w_n, tn * 4, err)) return false;
+            CK(cudaMemcpyAsync(c.pc_w, c.row_w, tn * 4, cudaMemcpyDeviceToHost, s));
+        }
         CK(cudaStreamSynchronize(s));
         b2.assign(c.bounds_pin, c.bounds_pin + n_vs + 1);
         const int r0 = b2[(size_t) v0], r1 = b2[(size_t) n_vs];
         // (the last layer's outputs may still be uploading from pc_y: done before the lane writes it again)
         if (c.pc_ev_set) CK(cudaEventSynchronize(c.pc_ev));
-        if (!pcpu_grow(c.pc_y, c.pc_y_n, (size_t) (r1 - r0) * D * 4, err)) return false;
+        if (!pcpu_grow(c.pc_y, c.pc_y_n, (size_t) (c.pc_sums ? T : r1 - r0) * D * 4, err)) return false;
         // (the share's slots set only now: a plan that failed above, its slots already moved, leaves pc_v0 at INT_MAX,
         // so no later flow_rest skips an expert - the caller's PcpuEnd resets it on every other way out)
         c.pc_v0 = v0;
@@ -11040,13 +11168,19 @@ struct Model::Impl {
         ++c.pc_layers;
         const Layer* lp = &l;
         Chunk* cp = &c;
-        c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), b2c = b2, D] {
+        c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), b2c = b2, D, T] {
             std::unique_lock<std::recursive_mutex> lk(lane_mu, std::try_to_lock);
             if (!lk.owns_lock()) {
                 pcpu_busy.fetch_add(1, std::memory_order_relaxed);
                 lk.lock();
             }
             const double t0 = now_ms();
+            if (cp->pc_sums) {
+                pcpu_sums(*lp, *cp, ex, b2c, T);
+                cp->pc_last_ms = now_ms() - t0;
+                cp->pc_ms += cp->pc_last_ms;
+                return;
+            }
             std::vector<Ent> ents;
             std::vector<int> slot_row;
             int slots = 0;
@@ -11103,10 +11237,19 @@ struct Model::Impl {
         const double tw = now_ms();
         c.pc_th.join();
         c.pc_wait_ms += now_ms() - tw;
+        if (any_run_abort_signal()) {   // (the lane may have stopped part way: neither its sums nor its time are good)
+            err = chunk_sig.abort_reason();
+            return false;
+        }
         pcpu_learn(c, c.pc_r1 - c.pc_r0);
         const int D = g.dim;
         cudaStream_t s = d.st;
-        for (int a = c.pc_r0; a < c.pc_r1; a += c.C) {
+        if (c.pc_sums) {   // (T <= the chunk's rows, which c.y holds)
+            const size_t n = (size_t) T * D;
+            CK(cudaMemcpyAsync(c.y, c.pc_y, n * 4, cudaMemcpyHostToDevice, s));
+            pcpu_add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(c.acc, c.y, n);
+        }
+        for (int a = c.pc_sums ? c.pc_r1 : c.pc_r0; a < c.pc_r1; a += c.C) {
             const int n = std::min(c.C, c.pc_r1 - a);
             CK(cudaMemcpyAsync(c.y, c.pc_y + (size_t) (a - c.pc_r0) * D, (size_t) n * D * 4, cudaMemcpyHostToDevice,
                                s));
