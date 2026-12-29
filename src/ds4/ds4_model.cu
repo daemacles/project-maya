@@ -11013,7 +11013,8 @@ struct Model::Impl {
         if (!pcpu_grow(c.pc_x, c.pc_x_n, xn * 4, err) || !pcpu_grow(c.pc_tok, c.pc_tok_n, tn * 4, err))
             return false;
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));
-        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
+        // (the weights by sorted row too, row_w: the fused window kernels read them there)
+        moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s, c.rw, c.row_w);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(c.pc_x, c.x, xn * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(c.pc_tok, c.row_tok, tn * 4, cudaMemcpyDeviceToHost, s));
@@ -17557,6 +17558,24 @@ struct Model::Impl {
                                  x_act_of(t) + (size_t) sl.b0 * fm.gu_blk_bytes);
             });
         }
+        // (a prompt chunk's rows past the window, DS4_PREFILL_CPU: each into its slot's row, which x_act reads; the
+        //  window's list above leaves them out.  DS4_PREFILL_CPU_XQ=1: over node 0's pool instead of this thread)
+        {
+            std::vector<std::pair<int, uint8_t*>> far;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i)
+                    if (en.tok[i] >= kWin) far.push_back({en.tok[i], x_act(en, i)});
+            const auto one = [&](int q) {
+                const float* xr = x + (size_t) far[(size_t) q].first * ldx;
+                uint8_t* to = far[(size_t) q].second;
+                gg::iq_cpu_quant(fm.gu_act, xr, E, to);
+            };
+            static const bool pool_xq = std::getenv("DS4_PREFILL_CPU_XQ") != nullptr &&
+                                        std::atoi(std::getenv("DS4_PREFILL_CPU_XQ")) != 0;
+            if (pool_xq && far.size() > 1 && !pools.empty()) pools[0]->run((int) far.size(), one);
+            else
+                for (int q = 0; q < (int) far.size(); ++q) one(q);
+        }
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
         if (qmode == LaneXQuantMode::kSerial) {
@@ -17762,6 +17781,25 @@ struct Model::Impl {
             return v == nullptr || std::atoi(v) != 0;
         }();
         const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
+        // (a prompt chunk's rows past the window, DS4_PREFILL_CPU: each into its slot's row, which x_act reads; the
+        //  window's list above leaves them out.  DS4_PREFILL_CPU_XQ=1: over node 0's pool instead of this thread)
+        {
+            std::vector<std::pair<int, uint8_t*>> far;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i)
+                    if (en.tok[i] >= kWin) far.push_back({en.tok[i], x_act(en, i)});
+            const auto one = [&](int q) {
+                const float* xr = x + (size_t) far[(size_t) q].first * ldx;
+                uint8_t* to = far[(size_t) q].second;
+                if (!mx_gu) gg::iq_cpu_quant(fm.gu_act, xr, E, to);
+                else gg::mx_quant(xr, E, (void*) to);
+            };
+            static const bool pool_xq = std::getenv("DS4_PREFILL_CPU_XQ") != nullptr &&
+                                        std::atoi(std::getenv("DS4_PREFILL_CPU_XQ")) != 0;
+            if (pool_xq && far.size() > 1 && !pools.empty()) pools[0]->run((int) far.size(), one);
+            else
+                for (int q = 0; q < (int) far.size(); ++q) one(q);
+        }
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
         if (!xq_tickets) {
